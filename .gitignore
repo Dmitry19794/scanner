@@ -1,0 +1,5 @@
+# Папка сборки Rust
+/logs/
+/env/
+/venv/
+*.log
