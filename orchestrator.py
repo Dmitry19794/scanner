@@ -176,8 +176,8 @@ class Database:
         """Получение статистики сканирования"""
         with psycopg2.connect(self.pg_dsn) as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT 
+                cur.execute("""
+                    SELECT 
                         COUNT(*) as total,
                         COUNT(*) FILTER (WHERE severity = 'critical') as critical,
                         COUNT(*) FILTER (WHERE severity = 'high') as high,
@@ -244,18 +244,23 @@ class Scanner:
         """ZMap сканирование"""
         logger.info(f"[{scan_id}] ZMap scanning {target}")
         
-        # Если одиночный IP - пропускаем ZMap
         try:
             ip = ipaddress.ip_address(target)
             logger.info(f"[{scan_id}] Single IP detected, skipping ZMap")
+            self.db.redis.publish('scan_updates', json.dumps({
+                'scan_id': scan_id,
+                'stage': 'zmap',
+                'count': 1
+            }))
             return [str(ip)]
         except ValueError:
-            pass  # Не IP, продолжаем с ZMap
+            pass
         
         output_file = self.config.output_dir / f"scan_{scan_id}" / "zmap.txt"
         output_file.parent.mkdir(parents=True, exist_ok=True)
         
-        # Определяем порты для сканирования
+        all_ips = set()
+        
         for port in self.config.ports:
             cmd = [
                 'sudo', self.config.zmap,
@@ -267,20 +272,18 @@ class Scanner:
             ]
             
             await run_cmd(cmd)
+            
+            if output_file.exists():
+                async with aiofiles.open(output_file) as f:
+                    async for line in f:
+                        ip = line.strip()
+                        if ip:
+                            all_ips.add(ip)
         
-        # Чтение результатов
-        ips = []
-        if output_file.exists():
-            async with aiofiles.open(output_file) as f:
-                async for line in f:
-                    ip = line.strip()
-                    if ip:
-                        ips.append(ip)
-        
+        ips = list(all_ips)
         self.stats['zmap_found'] = len(ips)
         logger.info(f"[{scan_id}] ZMap found: {len(ips)} hosts")
         
-        # Публикация в Redis для real-time обновления
         self.db.redis.publish('scan_updates', json.dumps({
             'scan_id': scan_id,
             'stage': 'zmap',
@@ -313,7 +316,6 @@ class Scanner:
             '-follow-redirects'
         ]
         
-        # Добавляем прокси если указан
         proxy = self.config.proxy_http or self.config.proxy_socks5
         if proxy:
             cmd.extend(['-http-proxy', proxy])
@@ -365,50 +367,69 @@ class Scanner:
         
         logger.info(f"[{scan_id}] Filtered: {len(filtered)} (removed {cf_count} CF)")
         
+        self.db.redis.publish('scan_updates', json.dumps({
+            'scan_id': scan_id,
+            'stage': 'cf_filter',
+            'count': len(filtered)
+        }))
+        
         return filtered
     
-    async def stage_zgrab2(self, ips: List[str], scan_id: int) -> List[Dict]:
-        """TLS fingerprinting"""
-        if not ips:
+    # === ИСПРАВЛЕННЫЙ МЕТОД ===
+    async def stage_zgrab2(self, httpx_results: List[Dict], scan_id: int) -> List[Dict]:
+        if not httpx_results:
             return []
-        
-        logger.info(f"[{scan_id}] zgrab2 TLS scanning {len(ips)} hosts")
-        
-        input_file = self.config.output_dir / f"scan_{scan_id}" / "zgrab_input.txt"
-        
-        # Создаём список target:port
-        targets = []
-        for ip in ips:
-            for port in self.config.ports:
-                if port in ['443', '8443']:  # Только HTTPS порты
-                    targets.append(f"{ip}:{port}")
-        
-        async with aiofiles.open(input_file, 'w') as f:
-            await f.write('\n'.join(targets))
-        
-        cmd = [
-            self.config.zgrab2, 'tls',
-            '--timeout', f"{self.config.timeout}s",
-            '--input-file', str(input_file),
-            '--senders', '100'
-        ]
-        
-        stdout, _, _ = await run_cmd(cmd)
-        
-        records = []
-        for line in stdout.splitlines():
-            if not line.strip():
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-        
-        self.stats['zgrab_tls'] = len(records)
-        logger.info(f"[{scan_id}] zgrab2: {len(records)} TLS records")
-        
-        return records
-    
+
+        # Группируем по порту
+        targets_by_port = defaultdict(list)
+        for entry in httpx_results:
+            url = entry.get('url', '')
+            port = entry.get('port')
+            ip = entry.get('_ip') or entry.get('host_ip')
+
+            if url.startswith('https://') and ip and port in (443, 8443):
+                targets_by_port[port].append(ip)
+
+        if not targets_by_port:
+            logger.info(f"[{scan_id}] No valid HTTPS targets for zgrab2")
+            return []
+
+        all_records = []
+        for port, ips in targets_by_port.items():
+            input_file = self.config.output_dir / f"scan_{scan_id}" / f"zgrab_input_{port}.txt"
+            async with aiofiles.open(input_file, 'w') as f:
+                await f.write('\n'.join(ips))
+
+            cmd = [
+                self.config.zgrab2, 'tls',
+                '--blocklist-file', '/dev/null',
+                '--input-file', str(input_file),
+                '--port', str(port),
+                '--connect-timeout', f"{self.config.timeout}s",
+                '--target-timeout', f"{self.config.timeout * 3}s",
+                '--senders', '30'
+            ]
+
+            stdout, _, _ = await run_cmd(cmd)
+
+            records = []
+            for line in stdout.splitlines():
+                if line.strip():
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+
+            all_records.extend(records)
+            self.stats['zgrab_tls'] += len(records)
+
+        logger.info(f"[{scan_id}] zgrab2: {len(all_records)} TLS records")
+        self.db.redis.publish('scan_updates', json.dumps({
+            'scan_id': scan_id,
+            'stage': 'zgrab2',
+            'count': len(all_records)
+        }))
+
     async def stage_nuclei(self, targets: List[str], scan_id: int) -> List[Dict]:
         """Nuclei vulnerability scanning"""
         if not targets:
@@ -428,7 +449,7 @@ class Scanner:
             '-json',
             '-o', str(output_file),
             '-severity', 'critical,high,medium',
-            '-c', '50',  # concurrency
+            '-c', '50',
             '-rate-limit', '150',
             '-silent'
         ]
@@ -439,7 +460,6 @@ class Scanner:
         
         await run_cmd(cmd, proxy=proxy)
         
-        # Парсинг результатов
         results = []
         if output_file.exists():
             async with aiofiles.open(output_file) as f:
@@ -452,7 +472,6 @@ class Scanner:
         self.stats['nuclei_found'] = len(results)
         logger.info(f"[{scan_id}] Nuclei found: {len(results)} vulnerabilities")
         
-        # Сохранение в БД
         db_results = [
             {
                 'ip': r.get('host', '').split('://')[1].split(':')[0] if '://' in r.get('host', '') else r.get('host'),
@@ -487,20 +506,18 @@ class Scanner:
         logger.info(f"[{scan_id}] Starting CrackMapExec brute-force on {len(targets)} targets")
         
         results = []
-        
-        # Protocols supported by CrackMapExec
         protocols = {
             '22': 'ssh',
             '445': 'smb',
             '3389': 'rdp',
+            '3389': 'rdp',
             '3306': 'mssql',
             '5985': 'winrm',
             '1433': 'mssql',
-            '5432': 'ssh',  # PostgreSQL через SSH
+            '5432': 'postgres',
             '21': 'ftp',
         }
         
-        # Group targets by protocol
         by_protocol = defaultdict(list)
         for target in targets:
             ip = target.get('_ip')
@@ -510,13 +527,11 @@ class Scanner:
             if protocol and ip:
                 by_protocol[protocol].append(ip)
         
-        # Run CrackMapExec for each protocol
         tasks = []
         for protocol, ips in by_protocol.items():
             if not ips:
                 continue
             
-            # Create targets file
             targets_file = self.config.output_dir / f"scan_{scan_id}" / f"cme_{protocol}_targets.txt"
             targets_file.parent.mkdir(parents=True, exist_ok=True)
             
@@ -525,10 +540,8 @@ class Scanner:
             
             tasks.append(self._brute_cme(protocol, targets_file, scan_id))
         
-        # Execute all brute-force attacks in parallel
         results_nested = await asyncio.gather(*tasks, return_exceptions=True)
         
-        # Flatten results
         for result_list in results_nested:
             if result_list and not isinstance(result_list, Exception):
                 results.extend(result_list)
@@ -536,7 +549,6 @@ class Scanner:
         self.stats['brute_success'] = len(results)
         logger.info(f"[{scan_id}] CrackMapExec success: {len(results)}")
         
-        # Save to database
         db_results = [
             {
                 'ip': r['ip'],
@@ -554,6 +566,12 @@ class Scanner:
         ]
         
         self.db.save_results(scan_id, db_results)
+        
+        self.db.redis.publish('scan_updates', json.dumps({
+            'scan_id': scan_id,
+            'stage': 'brute',
+            'count': len(results)
+        }))
         
         return results
     
@@ -688,12 +706,11 @@ class Scanner:
                 logger.warning(f"[{scan_id}] All IPs are Cloudflare")
                 filtered = httpx_results  # продолжаем со всеми
             
-            # 4. zgrab2
-            unique_ips = list(set(entry['_ip'] for entry in filtered))
-            tls_results = await self.stage_zgrab2(unique_ips, scan_id)
+            # 4. zgrab2 — ПЕРЕДАЁМ httpx_results, а не IP!
+            tls_results = await self.stage_zgrab2(filtered, scan_id)
             
             # 5. Nuclei
-            targets = [f"https://{entry['_ip']}:{entry.get('port', 443)}" for entry in filtered]
+            targets = [entry['url'] for entry in filtered if 'url' in entry and entry['url'].startswith(('http://', 'https://'))]
             nuclei_results = await self.stage_nuclei(targets, scan_id)
             
             # 6. Brute-force (только если Nuclei не нашёл critical уязвимости)

@@ -64,7 +64,6 @@ class ScanWorker:
         self.config = Config()
         self.db = Database(self.config)
         self.redis = None
-        self.pubsub = None
         self.active_scans = {}
         self.shutdown_event = asyncio.Event()
         
@@ -72,8 +71,6 @@ class ScanWorker:
         """Подключение к Redis"""
         try:
             self.redis = await aioredis.from_url(REDIS_URL, decode_responses=True)
-            self.pubsub = self.redis.pubsub()
-            await self.pubsub.subscribe('scan_queue')
             logger.info(f"Worker {self.worker_id} connected to Redis")
             return True
         except Exception as e:
@@ -83,9 +80,6 @@ class ScanWorker:
     async def disconnect_redis(self):
         """Отключение от Redis"""
         try:
-            if self.pubsub:
-                await self.pubsub.unsubscribe('scan_queue')
-                await self.pubsub.close()
             if self.redis:
                 await self.redis.close()
             logger.info("Disconnected from Redis")
@@ -163,56 +157,30 @@ class ScanWorker:
         
         try:
             while not self.shutdown_event.is_set():
+                # Блокирующее ожидание задачи
+                result = await self.redis.brpop("scan_queue", timeout=5)
+                if result is None:
+                    continue  # timeout, проверяем shutdown
+
+                _, message = result
                 try:
-                    # Ждём сообщения из Redis с timeout
-                    message = await asyncio.wait_for(
-                        self.pubsub.get_message(ignore_subscribe_messages=True),
-                        timeout=1.0
-                    )
-                    
-                    if message and message['type'] == 'message':
-                        try:
-                            # Парсим задачу
-                            task = json.loads(message['data'])
-                            scan_id = task.get('scan_id', 'unknown')
-                            
-                            logger.info(f"Received task: scan_id={scan_id}, target={task.get('target')}")
-                            
-                            # Проверяем лимит одновременных сканирований
-                            if len(self.active_scans) >= MAX_CONCURRENT_SCANS:
-                                logger.warning(f"Max concurrent scans reached ({MAX_CONCURRENT_SCANS}), queuing task")
-                                # В реальной системе тут нужно положить задачу обратно в очередь
-                                continue
-                            
-                            # Запускаем задачу асинхронно
-                            task_coro = self.process_task(task)
-                            task_obj = asyncio.create_task(task_coro)
-                            
-                            # Сохраняем в активные задачи
-                            self.active_scans[scan_id] = task_obj
-                            
-                            # Удаляем из активных при завершении
-                            def cleanup(scan_id):
-                                if scan_id in self.active_scans:
-                                    del self.active_scans[scan_id]
-                            
-                            task_obj.add_done_callback(lambda _: cleanup(scan_id))
-                            
-                        except json.JSONDecodeError as e:
-                            logger.error(f"Failed to parse task: {e}")
-                        except Exception as e:
-                            logger.error(f"Error processing message: {e}", exc_info=True)
-                    
-                except asyncio.TimeoutError:
-                    # Timeout - это нормально, просто продолжаем
-                    pass
+                    task = json.loads(message)
+                    scan_id = task.get('scan_id', 'unknown')
+                    logger.info(f"Received task: scan_id={scan_id}, target={task.get('target')}")
+
+                    # Ждём, пока не освободится слот
+                    while len(self.active_scans) >= MAX_CONCURRENT_SCANS:
+                        await asyncio.sleep(1)
+
+                    # Запускаем задачу
+                    task_coro = self.process_task(task)
+                    task_obj = asyncio.create_task(task_coro)
+                    self.active_scans[scan_id] = task_obj
+                    task_obj.add_done_callback(lambda fut, sid=scan_id: self.active_scans.pop(sid, None))
+
                 except Exception as e:
-                    logger.error(f"Error in message loop: {e}", exc_info=True)
-                    await asyncio.sleep(5)  # Wait before retry
-                
-                # Небольшая пауза между итерациями
-                await asyncio.sleep(0.1)
-        
+                    logger.error(f"Error processing task: {e}", exc_info=True)
+
         except asyncio.CancelledError:
             logger.info("Worker received shutdown signal")
         
